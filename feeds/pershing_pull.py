@@ -155,6 +155,12 @@ def main():
                 with sftp.open('/Inbox/' + f, 'rb') as fh: files[f] = fh.read()
         sftp.close(); t.close()
     if not files: print('No new files.'); return
+    # archive raw files first so a crash later can never lose a day (Pershing deletes on download)
+    if not dry:
+        requests.post(f"{db.url.replace('/rest/v1','')}/storage/v1/bucket", headers={**db.h}, data=json.dumps({'id':'custodian-feeds','name':'custodian-feeds','public':False}))
+        for name, data in files.items():
+            r = requests.post(f"{db.url.replace('/rest/v1','')}/storage/v1/object/custodian-feeds/pershing/{name}", headers={**db.h, 'Content-Type':'application/octet-stream', 'x-upsert':'true'}, data=data)
+            if r.status_code >= 300: print('WARNING archive failed for', name, r.status_code, r.text[:120])
     print('Files:', ', '.join(sorted(files)))
 
     # unzip + group by data date
