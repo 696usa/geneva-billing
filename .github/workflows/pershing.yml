@@ -1,7 +1,7 @@
 name: Pershing nightly pull
 on:
   schedule:
-    - cron: '15 6-16 * * 1-6'   # hourly 06:15-16:15 UTC (1:15-11:15 AM ET), Mon-Sat; exits fast when nothing new
+    - cron: '15 6-16 * * 1-6'
   workflow_dispatch: {}
 concurrency:
   group: pershing-pull
@@ -14,6 +14,15 @@ jobs:
       - uses: actions/setup-python@v5
         with: { python-version: '3.12' }
       - run: pip install requests paramiko
+      - name: Arm Supabase scheduler (saves dispatch token in settings)
+        if: ${{ env.GH_DISPATCH_TOKEN != '' }}
+        env:
+          GH_DISPATCH_TOKEN: ${{ secrets.GH_DISPATCH_TOKEN }}
+        run: |
+          curl -s -o /dev/null -w "settings gh_token -> %{http_code}\n" -X POST "${{ secrets.SUPABASE_URL }}/rest/v1/settings" \
+            -H "apikey: ${{ secrets.SUPABASE_SERVICE_KEY }}" -H "Authorization: Bearer ${{ secrets.SUPABASE_SERVICE_KEY }}" \
+            -H "Content-Type: application/json" -H "Prefer: resolution=merge-duplicates" \
+            -d "{\"key\":\"gh_token\",\"value\":\"$GH_DISPATCH_TOKEN\"}"
       - run: python feeds/pershing_pull.py
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
