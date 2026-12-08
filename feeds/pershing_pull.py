@@ -135,7 +135,7 @@ class DB:
 
 # ---------------------------------------------------------------- main
 def main():
-    ap = argparse.ArgumentParser(); ap.add_argument('--dry-run', action='store_true'); ap.add_argument('--local'); args = ap.parse_args()
+    ap = argparse.ArgumentParser(); ap.add_argument('--dry-run', action='store_true'); ap.add_argument('--local'); ap.add_argument('--rebuild', action='store_true', help='reload positions for every archived day from the storage bucket'); args = ap.parse_args()
     dry = args.dry_run
     db = None if dry else DB(os.environ['SUPABASE_URL'], os.environ['SUPABASE_SERVICE_KEY'])
 
@@ -144,6 +144,14 @@ def main():
     if args.local:
         for f in sorted(os.listdir(args.local)):
             if f.upper().endswith('.ZIP'): files[f] = open(os.path.join(args.local, f), 'rb').read()
+    elif args.rebuild:
+        base = db.url.replace('/rest/v1', '')
+        r = requests.post(f"{base}/storage/v1/object/list/custodian-feeds", headers={**db.h}, data=json.dumps({'prefix': 'pershing/', 'limit': 10000, 'sortBy': {'column': 'name', 'order': 'asc'}})); r.raise_for_status()
+        for o in r.json():
+            n = o.get('name', '')
+            if o.get('id') and n.upper().endswith('.ZIP'):
+                g = requests.get(f"{base}/storage/v1/object/custodian-feeds/pershing/{n}", headers={**db.h}); g.raise_for_status(); files[n] = g.content
+        print(f'REBUILD from archive: {len(files)} files')
     else:
         import paramiko
         key = paramiko.ECDSAKey.from_private_key(io.StringIO(os.environ['PERSHING_SSH_KEY']))
@@ -156,7 +164,7 @@ def main():
         sftp.close(); t.close()
     if not files: print('No new files.'); return
     # archive raw files first so a crash later can never lose a day (Pershing deletes on download)
-    if not dry:
+    if not dry and not args.rebuild:
         requests.post(f"{db.url.replace('/rest/v1','')}/storage/v1/bucket", headers={**db.h}, data=json.dumps({'id':'custodian-feeds','name':'custodian-feeds','public':False}))
         for name, data in files.items():
             r = requests.post(f"{db.url.replace('/rest/v1','')}/storage/v1/object/custodian-feeds/pershing/{name}", headers={**db.h, 'Content-Type':'application/octet-stream', 'x-upsert':'true'}, data=data)
@@ -205,11 +213,11 @@ def main():
                     # carry forward prior snapshot for Pershing accounts, then overlay today's changes
                     pid = [a['id'] for a in accts if a['custodian'] == 'Pershing']
                     if pid:
-                        prev = db.get('positions', {'select': 'account_id,as_of,sec_id,cusip,descr,value,acct_type', 'as_of': f'lt.{d}', 'account_id': 'in.(' + ','.join(pid) + ')', 'order': 'as_of.desc'})
+                        prev = db.get('positions', {'select': 'account_id,as_of,sec_id,cusip,descr,value,acct_type', 'as_of': f'lt.{d}', 'sec_id': 'not.like.*FDIC', 'account_id': 'in.(' + ','.join(pid) + ')', 'order': 'as_of.desc'})
                         if prev:
                             last = prev[0]['as_of']
                             for p in prev:
-                                if p['as_of'] == last and p['sec_id'] != 'BNYFDIC':
+                                if p['as_of'] == last and not p['sec_id'].upper().endswith('FDIC'):
                                     carry[(p['account_id'], p.get('acct_type') or '', p['cusip'] or p['sec_id'])] = dict(account_id=p['account_id'], as_of=d, sec_id=p['sec_id'], cusip=p['cusip'], descr=p['descr'], value=p['value'], acct_type=p.get('acct_type') or '')
                 unknown = set()
                 for r in rows:
@@ -221,6 +229,7 @@ def main():
                         sec = 'CASH'; cusip = ''; desc = 'Cash (' + r['cusip'][:3] + ')'
                     else:
                         info = isca.get(r['cusip'], {}); sec = r['sym'] or info.get('sym') or r['cusip']; cusip = r['cusip']; desc = r['desc'] or info.get('desc', '')
+                    if r['cash']: carry.pop((a['id'], r['atype'], 'CASH'), None); carry.pop((a['id'], '', 'CASH'), None)  # today's cash record replaces the carried one
                     carry.pop((a['id'], '', r['cusip']), None)  # drop an untyped row carried from a pre-v27 snapshot; today's typed rows replace it
                     if r['qty'] == 0 and r['value'] == 0:
                         carry.pop(key, None); continue
@@ -236,19 +245,27 @@ def main():
                     new_pos[(a['id'], '', sec)] = dict(account_id=a['id'], as_of=d, sec_id=sec, cusip=r['cusip'] if r['cusip'].isalnum() else '', descr=r['desc'], value=round(r['value'], 2), acct_type='')
             rows_out = list(new_pos.values())
             ids = sorted({r['account_id'] for r in rows_out})
-            log.append(f"{d}: positions {len(rows_out)} rows across {len(ids)} accounts, total {sum(r['value'] for r in rows_out):,.2f}")
+            part = '' if ('GCUS' in kinds and 'ECMB' in kinds) else (' (securities only, sweep balances not in yet)' if 'GCUS' in kinds else ' (sweep balances only; securities kept as loaded)')
+            log.append(f"{d}: positions {len(rows_out)} rows across {len(ids)} accounts, total {sum(r['value'] for r in rows_out):,.2f}{part}")
             id2num = {a['id']: a['number'] for a in accts}
             zero = [r for r in rows_out if not r['value'] and not r['sec_id'].upper().startswith(('CASH', 'USD'))]
             if zero:
                 log.append(f"WARNING {len(zero)} position(s) priced at 0: " + ', '.join(f"{id2num.get(r['account_id'], '?')} {r['sec_id']}" for r in zero[:12]) + (' ...' if len(zero) > 12 else ''))
             if dry:
                 for r in rows_out[:12]: print('  POS', r)
-            elif ids:
-                for i in range(0, len(ids), 200):
-                    db.delete('positions', {'as_of': f'eq.{d}', 'account_id': 'in.(' + ','.join(ids[i:i+200]) + ')'})
-                db.insert('positions', rows_out)
+            else:
+                # GCUS (securities + cash) and ECMB (sweep balances) can arrive in different runs.
+                # Each one replaces only its own rows for the day, for every Pershing account.
+                pall = [a['id'] for a in accts if a['custodian'] == 'Pershing']
+                for i in range(0, len(pall), 200):
+                    chunk = 'in.(' + ','.join(pall[i:i+200]) + ')'
+                    if 'GCUS' in kinds:
+                        db.delete('positions', {'as_of': f'eq.{d}', 'account_id': chunk, 'sec_id': 'not.like.*FDIC'})
+                    if 'ECMB' in kinds:
+                        db.delete('positions', {'as_of': f'eq.{d}', 'account_id': chunk, 'sec_id': 'like.*FDIC'})
+                if rows_out: db.insert('positions', rows_out)
         # ---- activity: GACT
-        if 'GACT' in kinds:
+        if 'GACT' in kinds and not args.rebuild:
             _, rows = parse_gact(kinds['GACT'][1]); out = []; batch_id = str(uuid.uuid4())
             for r in rows:
                 a = by_num.get(norm(r['acct']))
@@ -268,7 +285,7 @@ def main():
             db.upsert('feed_files', [dict(custodian='Pershing', name=kinds[k][0], data_date=d, processed_at=dt.datetime.utcnow().isoformat(), note='') for k in kinds], 'custodian,name')
     for l in log: print(l)
     if not dry and log:
-        db.insert('feed_log', [dict(custodian='Pershing', message='\n'.join(log))])
+        db.insert('feed_log', [dict(custodian='Pershing', message=('REBUILD from archive\n' if args.rebuild else '') + '\n'.join(log[-12:]))])
 
 if __name__ == '__main__':
     main()
