@@ -199,6 +199,13 @@ def main():
     else:
         accts = db.get('accounts', {'select': 'id,number,client_id,custodian,active'})
     by_num = {norm(a['number']): a for a in accts}
+    feed_nums = set()
+    for kinds_ in bydate.values():
+        for k_ in kinds_:
+            for ln in kinds_[k_][1].splitlines():
+                if ln[:3] in ('GCA', 'ECA', 'GAA'): feed_nums.add(norm(ln[11:20]))
+    prefixes = {n[:3] for n in feed_nums if len(n) >= 3}
+    feed_ids = [a['id'] for a in accts if a['custodian'] == 'Pershing' or norm(a['number']) in feed_nums or norm(a['number'])[:3] in prefixes]
 
     log = []
     for d in sorted(bydate):
@@ -211,7 +218,7 @@ def main():
                 _, refreshed, rows = parse_gcus(kinds['GCUS'][1])
                 if not refreshed and not dry:
                     # carry forward prior snapshot for Pershing accounts, then overlay today's changes
-                    pid = [a['id'] for a in accts if a['custodian'] == 'Pershing']
+                    pid = feed_ids
                     if pid:
                         prev = db.get('positions', {'select': 'account_id,as_of,sec_id,cusip,descr,value,acct_type', 'as_of': f'lt.{d}', 'sec_id': 'not.like.*FDIC', 'account_id': 'in.(' + ','.join(pid) + ')', 'order': 'as_of.desc'})
                         if prev:
@@ -256,7 +263,7 @@ def main():
             else:
                 # GCUS (securities + cash) and ECMB (sweep balances) can arrive in different runs.
                 # Each one replaces only its own rows for the day, for every Pershing account.
-                pall = [a['id'] for a in accts if a['custodian'] == 'Pershing']
+                pall = feed_ids
                 for i in range(0, len(pall), 200):
                     chunk = 'in.(' + ','.join(pall[i:i+200]) + ')'
                     if 'GCUS' in kinds:
