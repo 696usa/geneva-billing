@@ -1,7 +1,7 @@
 name: Schwab feed load
 on:
   schedule:
-    - cron: '45 14-18 * * 1-6'   # hourly 9:45 AM-1:45 PM ET, after the office PC's 9:15 download
+    - cron: '45 11-22 * * 1-6'   # hourly fallback; Supabase also triggers this job each hour
   workflow_dispatch: {}
 concurrency: { group: schwab-pull, cancel-in-progress: false }
 jobs:
