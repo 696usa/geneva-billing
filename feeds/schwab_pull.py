@@ -176,6 +176,29 @@ def load(db, files, dry=False):
     last4 = lambda n: '...' + n[-4:]
     log = [f"{n}: {note[n]}" for n in sorted(note) if note[n].startswith('ERROR')]
 
+    # A Schwab account that is not in the app yet is added automatically (its own client, named as Schwab titles it,
+    # unless a client with exactly that name already exists). Nothing is grouped into households.
+    if not dry:
+        new = {}
+        for d in sorted(x for x in days if x):
+            for recs in days[d].get('RPS', {}).values():
+                for r in recs.get('D2', []):
+                    n = acct_no(r['Account ID'])
+                    if n and n not in by_num and n not in new:
+                        new[n] = ' '.join(' '.join(x for x in (r.get('Account Title Line 1', ''), r.get('Account Title Line 2', '')) if x).split()) or f'Schwab {n}'
+        if new:
+            clients = {c['name'].strip().upper(): c['id'] for c in db.get('clients', {'select': 'id,name'})}
+            add_c, add_a, made = [], [], []
+            for n, title in sorted(new.items()):
+                cid = clients.get(title.upper())
+                if not cid:
+                    cid = str(uuid.uuid4()); clients[title.upper()] = cid; add_c.append(dict(id=cid, name=title))
+                a = dict(id=str(uuid.uuid4()), client_id=cid, custodian='Schwab', number=n, nickname='')
+                add_a.append(a); by_num[n] = a; accts.append(a); made.append(f"{last4(n)} {title}")
+            if add_c: db.insert('clients', add_c)
+            db.insert('accounts', add_a)
+            log.append(f"NEW: added {len(add_a)} Schwab account(s) to the app ({len(add_c)} new client(s)) - check their fee schedule: " + ', '.join(made[:40]) + (' ...' if len(made) > 40 else ''))
+
     for d in sorted(x for x in days if x):
         k = days[d]
         if 'RPS' in k:

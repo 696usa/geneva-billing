@@ -2,7 +2,12 @@ name: Schwab feed load
 on:
   schedule:
     - cron: '45 11-22 * * 1-6'   # hourly fallback; Supabase also triggers this job each hour
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      reload:
+        description: Load every file in the bucket again
+        type: boolean
+        default: false
 concurrency: { group: schwab-pull, cancel-in-progress: false }
 jobs:
   load:
@@ -12,7 +17,7 @@ jobs:
       - uses: actions/setup-python@v5
         with: { python-version: '3.12' }
       - run: pip install requests
-      - run: python feeds/schwab_pull.py
+      - run: python feeds/schwab_pull.py ${{ inputs.reload && '--reload' || '' }}
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
