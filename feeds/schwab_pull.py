@@ -110,6 +110,10 @@ def parse_trn(recs):
         qty = abs(fnum(r.get('Quantity')))
         if typ == 'Sell': qty = -qty
         cash = r.get('Ly St', '') == 'ca'
+        # a security moved in or out without a trade carries no cash amount: value it at the day's closing price
+        if not amt and qty and not cash and r.get('Transaction Category', '') == 'Security Transfers':
+            px = abs(fnum(r.get('Closing Price'))) or abs(fnum(r.get('Price')))
+            typ = 'Security transfer'; amt = round(qty * px, 2); credit = fnum(r.get('Quantity')) >= 0
         det = ' '.join(r.get('Transaction Detail Description', '').split())
         srcd = r.get('Transaction Source Code Description', '')
         out.append(dict(acct=acct_no(r['Account ID']), date=ymd(r.get('Trade Date')) or ymd(r.get('Business Date')), type=typ,
