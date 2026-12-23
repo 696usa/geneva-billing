@@ -74,8 +74,10 @@ def parse_ecmb(text):
     lines = text.splitlines(); date = header_date(lines[0]); rows = []
     for ln in lines:
         if ln[:3] != 'ECA': continue
-        rows.append(dict(acct=ln[11:20], fund=ln[55:59].strip(), cusip=ln[242:251].strip(),
-                         desc=ln[254:284].strip(), value=num(ln[98:116], 2) * sgn(ln[116])))
+        # balance plus the interest accrued so far this month (second amount field): Pershing's
+        # "Cash Management Balance" and Account Value include that accrual
+        rows.append(dict(acct=ln[11:20], fund=ln[55:59].strip(), cusip=ln[242:251].strip(), desc=ln[254:284].strip(),
+                         value=round(num(ln[98:116], 2) * sgn(ln[116]) + num(ln[117:135], 2) * sgn(ln[135]), 2)))
     return date, rows
 
 SOURCE_TYPES = {'MMK': 'Money market sweep', 'MCS': 'Coupon/interest', 'DIV': 'Dividend', 'INT': 'Interest',
