@@ -156,7 +156,13 @@ class DB:
         r = self.rq.get(f"{self.base}/storage/v1/object/{BUCKET}/{PREFIX}{name}", headers=self.h); r.raise_for_status(); return r.content
 
 # ---------------------------------------------------------------- load
+def has_column(db, table, col):
+    """True when the table already has this column (the app adds new columns the next time it is opened)."""
+    try: db.get(table, {'select': col, 'limit': '1'}); return True
+    except Exception: return False
+
 def load(db, files, dry=False):
+    has_qty = True if dry else has_column(db, 'positions', 'quantity')
     """files: {name: bytes}. Returns log lines."""
     norm = lambda s: re.sub(r'\D', '', s or '').lstrip('0')
     days = {}; note = {}; fdate = {}
@@ -217,8 +223,8 @@ def load(db, files, dry=False):
                 if not a: unknown.setdefault(p['acct'], ''); continue
                 if p['qty'] == 0 and p['value'] == 0: continue
                 key = (a['id'], p['rule'], p['cusip'] or p['sec'])
-                if key in rows: rows[key]['value'] = round(rows[key]['value'] + p['value'], 2)
-                else: rows[key] = dict(account_id=a['id'], as_of=d, sec_id=p['sec'], cusip=p['cusip'], descr=p['desc'], value=round(p['value'], 2), acct_type=p['rule'])
+                if key in rows: rows[key]['value'] = round(rows[key]['value'] + p['value'], 2); rows[key]['quantity'] = round((rows[key]['quantity'] or 0) + p['qty'], 5)
+                else: rows[key] = dict(account_id=a['id'], as_of=d, sec_id=p['sec'], cusip=p['cusip'], descr=p['desc'], value=round(p['value'], 2), acct_type=p['rule'], quantity=round(p['qty'], 5))
             for b in bal:
                 a = by_num.get(b['acct'])
                 if not a: unknown[b['acct']] = b['title']; continue
@@ -229,6 +235,9 @@ def load(db, files, dry=False):
                 theirs = b['net_mv_cash'] + b['margin']
                 if abs(mine - theirs) > 0.05: check.append(f"{last4(b['acct'])} loaded {mine:,.2f} vs Schwab {theirs:,.2f}")
             out = list(rows.values()); ids = sorted({r['account_id'] for r in out})
+            for r in out:                                   # every row carries the same columns; cash has no share quantity
+                if has_qty: r.setdefault('quantity', None)
+                else: r.pop('quantity', None)
             log.append(f"{d}: positions {len(out)} rows across {len(ids)} accounts, total {sum(r['value'] for r in out):,.2f} (master {', '.join(sorted(k['RPS']))})")
             if check: log.append('WARNING totals differ from Schwab balance record: ' + '; '.join(check[:8]))
             if unknown: log.append(f"{d}: {len(unknown)} Schwab account(s) not set up in app (add them with the full account number): " + ', '.join(f"{last4(n)} {t}".strip() for n, t in sorted(unknown.items())[:40]) + (' ...' if len(unknown) > 40 else ''))

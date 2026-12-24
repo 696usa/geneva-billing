@@ -135,11 +135,17 @@ class DB:
     def upsert(self, table, rows, on):
         r = requests.post(f"{self.url}/{table}", headers={**self.h, 'Prefer': 'resolution=merge-duplicates,return=minimal'}, params={'on_conflict': on}, data=json.dumps(rows)); r.raise_for_status()
 
+def has_column(db, table, col):
+    """True when the table already has this column (the app adds new columns the next time it is opened)."""
+    try: db.get(table, {'select': col, 'limit': '1'}); return True
+    except Exception: return False
+
 # ---------------------------------------------------------------- main
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument('--dry-run', action='store_true'); ap.add_argument('--local'); ap.add_argument('--rebuild', action='store_true', help='reload positions for every archived day from the storage bucket'); args = ap.parse_args()
     dry = args.dry_run
     db = None if dry else DB(os.environ['SUPABASE_URL'], os.environ['SUPABASE_SERVICE_KEY'])
+    has_qty = True if dry else has_column(db, 'positions', 'quantity')   # share quantity is written once the app has added the column
 
     # 1. fetch files
     files = {}  # name -> bytes
@@ -222,12 +228,12 @@ def main():
                     # carry forward prior snapshot for Pershing accounts, then overlay today's changes
                     pid = feed_ids
                     if pid:
-                        prev = db.get('positions', {'select': 'account_id,as_of,sec_id,cusip,descr,value,acct_type', 'as_of': f'lt.{d}', 'sec_id': 'not.like.*FDIC', 'account_id': 'in.(' + ','.join(pid) + ')', 'order': 'as_of.desc'})
+                        prev = db.get('positions', {'select': 'account_id,as_of,sec_id,cusip,descr,value,acct_type' + (',quantity' if has_qty else ''), 'as_of': f'lt.{d}', 'sec_id': 'not.like.*FDIC', 'account_id': 'in.(' + ','.join(pid) + ')', 'order': 'as_of.desc'})
                         if prev:
                             last = prev[0]['as_of']
                             for p in prev:
                                 if p['as_of'] == last and not p['sec_id'].upper().endswith('FDIC'):
-                                    carry[(p['account_id'], p.get('acct_type') or '', p['cusip'] or p['sec_id'])] = dict(account_id=p['account_id'], as_of=d, sec_id=p['sec_id'], cusip=p['cusip'], descr=p['descr'], value=p['value'], acct_type=p.get('acct_type') or '')
+                                    carry[(p['account_id'], p.get('acct_type') or '', p['cusip'] or p['sec_id'])] = dict(account_id=p['account_id'], as_of=d, sec_id=p['sec_id'], cusip=p['cusip'], descr=p['descr'], value=p['value'], acct_type=p.get('acct_type') or '', quantity=p.get('quantity'))
                 unknown = set()
                 for r in rows:
                     a = by_num.get(norm(r['acct']))
@@ -242,7 +248,7 @@ def main():
                     carry.pop((a['id'], '', r['cusip']), None)  # drop an untyped row carried from a pre-v27 snapshot; today's typed rows replace it
                     if r['qty'] == 0 and r['value'] == 0:
                         carry.pop(key, None); continue
-                    carry[key] = dict(account_id=a['id'], as_of=d, sec_id=sec, cusip=cusip, descr=desc, value=round(r['value'], 2), acct_type=r['atype'])
+                    carry[key] = dict(account_id=a['id'], as_of=d, sec_id=sec, cusip=cusip, descr=desc, value=round(r['value'], 2), acct_type=r['atype'], quantity=None if r['cash'] else round(r['qty'], 5))
                 if unknown: log.append(f"{d} GCUS: {len(unknown)} account(s) not set up in app: {', '.join(sorted(unknown)[:8])}")
                 new_pos.update(carry)
             if 'ECMB' in kinds:
@@ -253,6 +259,9 @@ def main():
                     sec = (r['fund'] + 'FDIC') if 'FDIC' in r['cusip'].upper() else (isca.get(r['cusip'], {}).get('sym') or r['cusip'] or r['fund'])
                     new_pos[(a['id'], '', sec)] = dict(account_id=a['id'], as_of=d, sec_id=sec, cusip=r['cusip'] if r['cusip'].isalnum() else '', descr=r['desc'], value=round(r['value'], 2), acct_type='')
             rows_out = list(new_pos.values())
+            for r in rows_out:                              # every row carries the same columns; sweep balances have no share quantity
+                if has_qty: r.setdefault('quantity', None)
+                else: r.pop('quantity', None)
             ids = sorted({r['account_id'] for r in rows_out})
             part = '' if ('GCUS' in kinds and 'ECMB' in kinds) else (' (securities only, sweep balances not in yet)' if 'GCUS' in kinds else ' (sweep balances only; securities kept as loaded)')
             log.append(f"{d}: positions {len(rows_out)} rows across {len(ids)} accounts, total {sum(r['value'] for r in rows_out):,.2f}{part}")
